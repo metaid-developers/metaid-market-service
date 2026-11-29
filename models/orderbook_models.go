@@ -8,20 +8,23 @@ import (
 )
 
 type OrderbookPairModel struct {
-	Id            int64  `gorm:"column:id;primaryKey;autoIncrement" json:"id"`
-	PairKey       string `gorm:"column:pair_key;size:180;uniqueIndex" json:"pairKey"`
-	TokenCodeHash string `gorm:"column:token_codehash" json:"tokenCodeHash"`
-	TokenID       string `gorm:"column:token_id" json:"tokenID"`
-	Symbol        string `gorm:"column:symbol" json:"symbol"`
-	Decimals      int    `gorm:"column:decimals" json:"decimals"`
-	QuoteCodeHash string `gorm:"column:quote_codehash;size:40;default:''" json:"quoteCodeHash"`
-	QuoteTokenID  string `gorm:"column:quote_token_id;size:40;default:''" json:"quoteTokenID"`
-	QuoteSymbol   string `gorm:"column:quote_symbol;size:32;default:'SPACE'" json:"quoteSymbol"`
-	QuoteDecimals int    `gorm:"column:quote_decimals;default:8" json:"quoteDecimals"`
-	TickSize      string `gorm:"column:tick_size" json:"tickSize"`
-	Status        int    `gorm:"column:status" json:"status"`
-	CreatedAt     int64  `gorm:"column:created_at" json:"createdAt"`
-	UpdatedAt     int64  `gorm:"column:updated_at" json:"updatedAt"`
+	Id             int64  `gorm:"column:id;primaryKey;autoIncrement" json:"id"`
+	PairKey        string `gorm:"column:pair_key;size:180;uniqueIndex" json:"pairKey"`
+	TokenCodeHash  string `gorm:"column:token_codehash" json:"tokenCodeHash"`
+	TokenID        string `gorm:"column:token_id" json:"tokenID"`
+	Symbol         string `gorm:"column:symbol" json:"symbol"`
+	Decimals       int    `gorm:"column:decimals" json:"decimals"`
+	QuoteCodeHash  string `gorm:"column:quote_codehash;size:40;default:''" json:"quoteCodeHash"`
+	QuoteTokenID   string `gorm:"column:quote_token_id;size:40;default:''" json:"quoteTokenID"`
+	QuoteSymbol    string `gorm:"column:quote_symbol;size:32;default:'SPACE'" json:"quoteSymbol"`
+	QuoteDecimals  int    `gorm:"column:quote_decimals;default:8" json:"quoteDecimals"`
+	TickSize       string `gorm:"column:tick_size" json:"tickSize"`
+	Status         int    `gorm:"column:status" json:"status"`
+	ListingTxid    string `gorm:"column:listing_txid;size:80;default:''" json:"listingTxid"`
+	ListingFeeSats int64  `gorm:"column:listing_fee_sats;default:0" json:"listingFeeSats"`
+	ListedBy       string `gorm:"column:listed_by;size:128;default:''" json:"listedBy"`
+	CreatedAt      int64  `gorm:"column:created_at" json:"createdAt"`
+	UpdatedAt      int64  `gorm:"column:updated_at" json:"updatedAt"`
 }
 
 func (OrderbookPairModel) TableName() string {
@@ -117,10 +120,39 @@ func (d *orderbookDao) UpsertPair(m *OrderbookPairModel) error {
 	if db == nil || m == nil {
 		return nil
 	}
+	cols := []string{"symbol", "decimals", "quote_codehash", "quote_token_id", "quote_symbol", "quote_decimals", "tick_size", "status", "updated_at"}
+	if m.ListingTxid != "" {
+		cols = append(cols, "listing_txid", "listing_fee_sats", "listed_by")
+	}
 	return db.Clauses(clause.OnConflict{
 		Columns:   []clause.Column{{Name: "pair_key"}},
-		DoUpdates: clause.AssignmentColumns([]string{"symbol", "decimals", "quote_codehash", "quote_token_id", "quote_symbol", "quote_decimals", "tick_size", "status", "updated_at"}),
+		DoUpdates: clause.AssignmentColumns(cols),
 	}).Create(m).Error
+}
+
+func (d *orderbookDao) GetPairByKey(pairKey string) (*OrderbookPairModel, error) {
+	db := major.GetSqlDB()
+	if db == nil {
+		return nil, nil
+	}
+	var out OrderbookPairModel
+	err := db.Where("pair_key = ?", pairKey).First(&out).Error
+	if err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (d *orderbookDao) HasListingTxid(txid string) (bool, error) {
+	db := major.GetSqlDB()
+	if db == nil || txid == "" {
+		return false, nil
+	}
+	var count int64
+	if err := db.Model(&OrderbookPairModel{}).Where("listing_txid = ?", txid).Count(&count).Error; err != nil {
+		return false, err
+	}
+	return count > 0, nil
 }
 
 func (d *orderbookDao) ListOpenOrdersMap() (map[string]OrderbookOrderModel, error) {
@@ -174,6 +206,18 @@ func (d *orderbookDao) ListPairs() ([]OrderbookPairModel, error) {
 	var out []OrderbookPairModel
 	err := db.Where("status = 1").Order("id asc").Find(&out).Error
 	return out, err
+}
+
+// DisableUnpaidNonPresetPairs deactivates legacy default preset pairs that were removed from
+// config while preserving any user-listed custom pair that paid a BTC listing fee (listing_txid <> '').
+func (d *orderbookDao) DisableUnpaidNonPresetPairs(activePresetKeys []string) error {
+	db := major.GetSqlDB()
+	if db == nil || len(activePresetKeys) == 0 {
+		return nil
+	}
+	return db.Model(&OrderbookPairModel{}).
+		Where("status = 1 AND (listing_txid = '' OR listing_txid IS NULL) AND pair_key NOT IN ?", activePresetKeys).
+		Update("status", 0).Error
 }
 
 func (d *orderbookDao) UpsertOrder(m *OrderbookOrderModel) error {

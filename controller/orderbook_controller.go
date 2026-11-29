@@ -12,9 +12,15 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/btcsuite/btcd/btcutil"
+	"github.com/btcsuite/btcd/txscript"
+	"github.com/btcsuite/btcd/wire"
 	"github.com/gin-gonic/gin"
+	"metaid-market-service/common"
+	"metaid-market-service/conf"
 	"metaid-market-service/models"
 	ob "metaid-market-service/service/orderbook_service"
 )
@@ -38,6 +44,7 @@ func RegisterOrderbookRoutes(v1 *gin.RouterGroup) {
 	g := v1.Group("/orderbook")
 	{
 		g.GET("/pairs", OrderbookListPairs)
+		g.POST("/pairs/list", OrderbookListCustomPair)
 		g.GET("/depth", OrderbookGetDepth)
 		g.GET("/trades", OrderbookGetTrades)
 		g.GET("/klines", OrderbookGetKlines)
@@ -88,12 +95,32 @@ func resolvePairKeyFromQuery(c *gin.Context) string {
 	return ""
 }
 
+func resolveOrderbookListingFee(cfg *conf.OrderbookConfig) (int64, string) {
+	feeSats := conf.DefaultOrderbookListingFeeSats
+	feeAddr := conf.DefaultOrderbookListingFeeAddressMain
+	if strings.EqualFold(conf.Net, "testnet") {
+		feeAddr = conf.DefaultOrderbookListingFeeAddressTest
+	}
+	if cfg != nil {
+		if cfg.ListingFeeSats > 0 {
+			feeSats = cfg.ListingFeeSats
+		}
+		if strings.TrimSpace(cfg.ListingFeeAddress) != "" {
+			feeAddr = strings.TrimSpace(cfg.ListingFeeAddress)
+		}
+	}
+	return feeSats, feeAddr
+}
+
 // GET /api/v1/orderbook/pairs
 func OrderbookListPairs(c *gin.Context) {
 	s := ob.GetOrderbookSyncer()
+	feeSats, feeAddr := resolveOrderbookListingFee(s.Config())
 	obOK(c, gin.H{
-		"pairs":   s.Book().ListPairs(),
-		"lastSeq": s.LastSeq(),
+		"pairs":             s.Book().ListPairs(),
+		"lastSeq":           s.LastSeq(),
+		"listingFeeSats":    feeSats,
+		"listingFeeAddress": feeAddr,
 	})
 }
 
@@ -758,4 +785,215 @@ func OrderbookRefundPrepare(c *gin.Context) {
 		return
 	}
 	c.Data(status, "application/json; charset=utf-8", raw)
+}
+
+var (
+	obBroadcastBtcTx = func(rawTx string) (string, error) {
+		return common.BroadcastTx("btc", rawTx)
+	}
+	obUsedListingTxidsMu sync.Mutex
+	obUsedListingTxids   = make(map[string]struct{})
+)
+
+type listCustomPairRequest struct {
+	TokenCodeHash      string `json:"tokenCodeHash"`
+	TokenID            string `json:"tokenID"`
+	Symbol             string `json:"symbol"`
+	Decimals           int    `json:"decimals"`
+	QuoteTokenCodeHash string `json:"quoteTokenCodeHash,omitempty"`
+	QuoteTokenID       string `json:"quoteTokenID,omitempty"`
+	QuoteSymbol        string `json:"quoteSymbol,omitempty"`
+	QuoteDecimals      int    `json:"quoteDecimals,omitempty"`
+	PayerAddress       string `json:"payerAddress,omitempty"`
+	RawTx              string `json:"rawTx"`
+}
+
+func isHex40(s string) bool {
+	if len(s) != 40 {
+		return false
+	}
+	_, err := hex.DecodeString(s)
+	return err == nil
+}
+
+// POST /api/v1/orderbook/pairs/list
+// Verifies a signed BTC transaction paying the platform listing fee (>= 300,000 sats to
+// metaid.market platform address), broadcasts it, and permanently registers the custom pair.
+func OrderbookListCustomPair(c *gin.Context) {
+	if !obWriteLimiter.allow(c.ClientIP(), 20, time.Minute) {
+		obErr(c, http.StatusTooManyRequests, "orderbook rate limit exceeded")
+		return
+	}
+	var req listCustomPairRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		obErr(c, http.StatusBadRequest, "invalid list custom pair body: "+err.Error())
+		return
+	}
+
+	baseCH := strings.ToLower(strings.TrimSpace(req.TokenCodeHash))
+	baseID := strings.ToLower(strings.TrimSpace(req.TokenID))
+	sym := strings.ToUpper(strings.TrimSpace(req.Symbol))
+	if !isHex40(baseCH) || !isHex40(baseID) {
+		obErr(c, http.StatusBadRequest, "tokenCodeHash and tokenID must each be 40-char hex strings")
+		return
+	}
+	if sym == "" || len(sym) > 24 {
+		obErr(c, http.StatusBadRequest, "symbol is required (1-24 characters)")
+		return
+	}
+	dec := req.Decimals
+	if dec < 0 || dec > 18 {
+		obErr(c, http.StatusBadRequest, "decimals must be between 0 and 18")
+		return
+	}
+
+	quoteCH := strings.ToLower(strings.TrimSpace(req.QuoteTokenCodeHash))
+	quoteID := strings.ToLower(strings.TrimSpace(req.QuoteTokenID))
+	quoteSym := strings.ToUpper(strings.TrimSpace(req.QuoteSymbol))
+	quoteDec := req.QuoteDecimals
+	isTokenPair := quoteCH != "" || quoteID != ""
+	var pairKey string
+	if isTokenPair {
+		if !isHex40(quoteCH) || !isHex40(quoteID) {
+			obErr(c, http.StatusBadRequest, "quoteTokenCodeHash and quoteTokenID must each be 40-char hex strings")
+			return
+		}
+		if baseCH == quoteCH && baseID == quoteID {
+			obErr(c, http.StatusBadRequest, "base token and quote token must be distinct")
+			return
+		}
+		if quoteSym == "" || len(quoteSym) > 24 {
+			obErr(c, http.StatusBadRequest, "quoteSymbol is required for FT/FT pairs")
+			return
+		}
+		if quoteDec < 0 || quoteDec > 18 {
+			obErr(c, http.StatusBadRequest, "quoteDecimals must be between 0 and 18")
+			return
+		}
+		pairKey = ob.MakeTokenPairKey(baseCH, baseID, quoteCH, quoteID)
+	} else {
+		quoteSym = "SPACE"
+		quoteDec = 8
+		pairKey = ob.MakePairKey(baseCH, baseID)
+	}
+
+	s := ob.GetOrderbookSyncer()
+	for _, existing := range s.Book().ListPairs() {
+		if strings.EqualFold(existing.PairKey, pairKey) {
+			obErr(c, http.StatusBadRequest, "pair is already listed")
+			return
+		}
+	}
+
+	rawTxHex := strings.TrimSpace(req.RawTx)
+	if rawTxHex == "" {
+		obErr(c, http.StatusBadRequest, "rawTx paying the BTC listing fee is required")
+		return
+	}
+	rawBytes, err := hex.DecodeString(rawTxHex)
+	if err != nil || len(rawBytes) == 0 {
+		obErr(c, http.StatusBadRequest, "invalid rawTx hex")
+		return
+	}
+	var msgTx wire.MsgTx
+	if err := msgTx.Deserialize(bytes.NewReader(rawBytes)); err != nil {
+		obErr(c, http.StatusBadRequest, "failed to deserialize BTC transaction: "+err.Error())
+		return
+	}
+
+	requiredFeeSats, feeAddrStr := resolveOrderbookListingFee(s.Config())
+	netParams := common.GetNetParams(conf.Net, "btc")
+	feeAddr, err := btcutil.DecodeAddress(feeAddrStr, netParams)
+	if err != nil {
+		obErr(c, http.StatusInternalServerError, "invalid platform listing fee address configuration")
+		return
+	}
+	expectedScript, err := txscript.PayToAddrScript(feeAddr)
+	if err != nil {
+		obErr(c, http.StatusInternalServerError, "failed to derive platform fee script")
+		return
+	}
+
+	var paidSats int64
+	for _, out := range msgTx.TxOut {
+		if bytes.Equal(out.PkScript, expectedScript) {
+			paidSats += out.Value
+		}
+	}
+	if paidSats < requiredFeeSats {
+		obErr(c, http.StatusBadRequest, fmt.Sprintf(
+			"insufficient BTC listing fee: found %d sats to %s, required >= %d sats",
+			paidSats, feeAddrStr, requiredFeeSats,
+		))
+		return
+	}
+
+	rawTxHash := msgTx.TxHash().String()
+	txid := rawTxHash
+
+	obUsedListingTxidsMu.Lock()
+	_, alreadyUsedMem := obUsedListingTxids[rawTxHash]
+	obUsedListingTxidsMu.Unlock()
+	if alreadyUsedMem {
+		obErr(c, http.StatusBadRequest, "this BTC payment transaction has already been used for listing")
+		return
+	}
+	if usedDB, err := models.OrderbookDao().HasListingTxid(rawTxHash); err == nil && usedDB {
+		obErr(c, http.StatusBadRequest, "this BTC payment transaction has already been used for listing")
+		return
+	}
+
+	broadcastTxid, err := obBroadcastBtcTx(rawTxHex)
+	if err != nil {
+		errLow := strings.ToLower(err.Error())
+		if !strings.Contains(errLow, "already in block chain") &&
+			!strings.Contains(errLow, "txn-already-known") &&
+			!strings.Contains(errLow, "already exists") {
+			obErr(c, http.StatusBadGateway, "failed to broadcast BTC listing fee transaction: "+err.Error())
+			return
+		}
+	}
+	if strings.TrimSpace(broadcastTxid) != "" {
+		txid = strings.TrimSpace(broadcastTxid)
+	}
+
+	obUsedListingTxidsMu.Lock()
+	obUsedListingTxids[rawTxHash] = struct{}{}
+	obUsedListingTxids[txid] = struct{}{}
+	obUsedListingTxidsMu.Unlock()
+
+	s.Book().SetPairMetadataFull(pairKey, sym, dec, quoteSym, quoteDec)
+	nowMs := time.Now().UnixMilli()
+	_ = models.OrderbookDao().UpsertPair(&models.OrderbookPairModel{
+		PairKey:        pairKey,
+		TokenCodeHash:  baseCH,
+		TokenID:        baseID,
+		Symbol:         sym,
+		Decimals:       dec,
+		QuoteCodeHash:  quoteCH,
+		QuoteTokenID:   quoteID,
+		QuoteSymbol:    quoteSym,
+		QuoteDecimals:  quoteDec,
+		Status:         1,
+		ListingTxid:    txid,
+		ListingFeeSats: paidSats,
+		ListedBy:       strings.TrimSpace(req.PayerAddress),
+		CreatedAt:      nowMs,
+		UpdatedAt:      nowMs,
+	})
+
+	var createdPair *ob.PairSummary
+	for _, p := range s.Book().ListPairs() {
+		if strings.EqualFold(p.PairKey, pairKey) {
+			cp := p
+			createdPair = &cp
+			break
+		}
+	}
+	obOK(c, gin.H{
+		"pairKey":     pairKey,
+		"pair":        createdPair,
+		"paymentTxid": txid,
+		"paidSats":    paidSats,
+	})
 }

@@ -141,8 +141,9 @@ func (s *Syncer) Start() {
 		}
 	}
 
-	// Register default / configured preset pairs first so mainstream markets (WBTC, METAID, MC)
+	// Register default / configured preset pairs first so mainstream markets
 	// are immediately selectable with accurate metadata even before the first order is placed.
+	presetKeys := make([]string, 0, len(s.cfg.PresetPairs))
 	for _, p := range s.cfg.PresetPairs {
 		pk := strings.ToLower(strings.TrimSpace(p.PairKey))
 		if pk == "" && p.TokenCodeHash != "" && p.TokenID != "" {
@@ -155,6 +156,7 @@ func (s *Syncer) Start() {
 		if pk == "" {
 			continue
 		}
+		presetKeys = append(presetKeys, pk)
 		dec := p.Decimals
 		if dec <= 0 {
 			dec = 8
@@ -189,6 +191,9 @@ func (s *Syncer) Start() {
 	}
 
 	if s.persistDB {
+		if len(presetKeys) > 0 {
+			_ = models.OrderbookDao().DisableUnpaidNonPresetPairs(presetKeys)
+		}
 		if pairs, err := models.OrderbookDao().ListPairs(); err == nil {
 			for _, p := range pairs {
 				s.book.SetPairMetadataFull(p.PairKey, p.Symbol, p.Decimals, p.QuoteSymbol, p.QuoteDecimals)

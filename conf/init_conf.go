@@ -2,6 +2,7 @@ package conf
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/spf13/viper"
 )
@@ -74,19 +75,27 @@ type OrderbookPresetPairConfig struct {
 }
 
 type OrderbookConfig struct {
-	Enabled        bool                          `json:"enabled"`
-	ServiceUrl     string                        `json:"service_url"`
-	HigunUrl       string                        `json:"higun_url"`
-	AskCodeHash    string                        `json:"ask_codehash"`
-	BidCodeHash    string                        `json:"bid_codehash"`
-	TokenCodeHash  string                        `json:"token_codehash"`
-	QuoteTokens    []string                      `json:"quote_tokens"`
-	PresetPairs    []OrderbookPresetPairConfig   `json:"preset_pairs"`
-	FeeBps         int                           `json:"fee_bps"`
-	FeeAddress     string                        `json:"fee_address"`
-	PollIntervalMs int                           `json:"poll_interval_ms"`
-	SoftLockTTLSec int                           `json:"soft_lock_ttl_sec"`
+	Enabled           bool                        `json:"enabled"`
+	ServiceUrl        string                      `json:"service_url"`
+	HigunUrl          string                      `json:"higun_url"`
+	AskCodeHash       string                      `json:"ask_codehash"`
+	BidCodeHash       string                      `json:"bid_codehash"`
+	TokenCodeHash     string                      `json:"token_codehash"`
+	QuoteTokens       []string                    `json:"quote_tokens"`
+	PresetPairs       []OrderbookPresetPairConfig `json:"preset_pairs"`
+	FeeBps            int                         `json:"fee_bps"`
+	FeeAddress        string                      `json:"fee_address"`
+	ListingFeeSats    int64                       `json:"listing_fee_sats"`
+	ListingFeeAddress string                      `json:"listing_fee_address"`
+	PollIntervalMs    int                         `json:"poll_interval_ms"`
+	SoftLockTTLSec    int                         `json:"soft_lock_ttl_sec"`
 }
+
+const (
+	DefaultOrderbookListingFeeSats        int64 = 300000
+	DefaultOrderbookListingFeeAddressMain       = "bc1pf4gj2uyjfytzzx3h06m977tvw6pl6hgy6kmgyle2757pcrrukr8s2srvy5"
+	DefaultOrderbookListingFeeAddressTest       = "tb1pf4gj2uyjfytzzx3h06m977tvw6pl6hgy6kmgyle2757pcrrukr8sac4r7m"
+)
 
 func DefaultOrderbookPresetPairs() []OrderbookPresetPairConfig {
 	const (
@@ -98,6 +107,15 @@ func DefaultOrderbookPresetPairs() []OrderbookPresetPairConfig {
 		mcID     = "07e4c5a9f866164108de005be81d40ccbd2e964c"
 	)
 	return []OrderbookPresetPairConfig{
+		{
+			PairKey:       mcCH + ":" + mcID,
+			TokenCodeHash: mcCH,
+			TokenID:       mcID,
+			Symbol:        "MC",
+			Decimals:      8,
+			QuoteSymbol:   "SPACE",
+			QuoteDecimals: 8,
+		},
 		{
 			PairKey:       wbtcCH + ":" + wbtcID,
 			TokenCodeHash: wbtcCH,
@@ -118,39 +136,14 @@ func DefaultOrderbookPresetPairs() []OrderbookPresetPairConfig {
 			QuoteSymbol:        "WBTC",
 			QuoteDecimals:      8,
 		},
-		{
-			PairKey:            mcCH + ":" + mcID + "/" + wbtcCH + ":" + wbtcID,
-			TokenCodeHash:      mcCH,
-			TokenID:            mcID,
-			Symbol:             "MC",
-			Decimals:           8,
-			QuoteTokenCodeHash: wbtcCH,
-			QuoteTokenID:       wbtcID,
-			QuoteSymbol:        "WBTC",
-			QuoteDecimals:      8,
-		},
-		{
-			PairKey:       metaidCH + ":" + metaidID,
-			TokenCodeHash: metaidCH,
-			TokenID:       metaidID,
-			Symbol:        "METAID",
-			Decimals:      8,
-			QuoteSymbol:   "SPACE",
-			QuoteDecimals: 8,
-		},
-		{
-			PairKey:       mcCH + ":" + mcID,
-			TokenCodeHash: mcCH,
-			TokenID:       mcID,
-			Symbol:        "MC",
-			Decimals:      8,
-			QuoteSymbol:   "SPACE",
-			QuoteDecimals: 8,
-		},
 	}
 }
 
 func DefaultOrderbookConfig() *OrderbookConfig {
+	listingAddr := DefaultOrderbookListingFeeAddressMain
+	if strings.EqualFold(Net, "testnet") {
+		listingAddr = DefaultOrderbookListingFeeAddressTest
+	}
 	return &OrderbookConfig{
 		Enabled:       false,
 		ServiceUrl:    "http://127.0.0.1:18082",
@@ -161,11 +154,13 @@ func DefaultOrderbookConfig() *OrderbookConfig {
 		QuoteTokens: []string{
 			"c9cc7bbd1010b44873959a8b1a2bcedeb62302b7:2ee1af1ae2d3605f08894c17358c99f1fc4c1325",
 		},
-		PresetPairs:    DefaultOrderbookPresetPairs(),
-		FeeBps:         25,
-		FeeAddress:     "",
-		PollIntervalMs: 300,
-		SoftLockTTLSec: 25,
+		PresetPairs:       DefaultOrderbookPresetPairs(),
+		FeeBps:            25,
+		FeeAddress:        "",
+		ListingFeeSats:    DefaultOrderbookListingFeeSats,
+		ListingFeeAddress: listingAddr,
+		PollIntervalMs:    300,
+		SoftLockTTLSec:    25,
 	}
 }
 
@@ -298,6 +293,12 @@ func InitConfig() {
 	}
 	if v := viper.GetString("orderbook.fee_address"); v != "" {
 		obCfg.FeeAddress = v
+	}
+	if v := viper.GetInt64("orderbook.listing_fee_sats"); v > 0 {
+		obCfg.ListingFeeSats = v
+	}
+	if v := viper.GetString("orderbook.listing_fee_address"); v != "" {
+		obCfg.ListingFeeAddress = v
 	}
 	if v := viper.GetInt("orderbook.poll_interval_ms"); v > 0 {
 		obCfg.PollIntervalMs = v
