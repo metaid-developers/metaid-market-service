@@ -717,19 +717,22 @@ func (s *Syncer) recordAndBroadcastTrade(tr TradeRecord) {
 			TradeTime:     tr.TradeTime,
 		})
 	}
-	s.hub.Broadcast("trades:"+tr.PairKey, WSMessage{
+	pairKey := strings.ToLower(strings.TrimSpace(tr.PairKey))
+	tr.PairKey = pairKey
+	s.hub.Broadcast("trades:"+pairKey, WSMessage{
 		Channel: "trades",
-		Pair:    tr.PairKey,
+		Pair:    pairKey,
 		Data:    tr,
 		Ts:      tr.TradeTime,
 	})
 }
 
 func (s *Syncer) broadcastDepth(pairKey string) {
-	depth := s.book.GetDepth(pairKey, DefaultDepthPrecision, 50)
-	s.hub.Broadcast("depth:"+pairKey, WSMessage{
+	pk := strings.ToLower(strings.TrimSpace(pairKey))
+	depth := s.book.GetDepth(pk, DefaultDepthPrecision, 50)
+	s.hub.Broadcast("depth:"+pk, WSMessage{
 		Channel: "depth",
-		Pair:    pairKey,
+		Pair:    pk,
 		Data:    depth,
 		Ts:      depth.UpdatedAt,
 	})

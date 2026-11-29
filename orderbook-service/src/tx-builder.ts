@@ -379,7 +379,15 @@ function selectTokenUtxos(utxos: TokenUtxo[], requiredAmount: bigint, maxInputs 
     if (selected.length >= maxInputs) break
   }
   if (total < requiredAmount) {
-    throw new Error(`Insufficient token balance (in <=${maxInputs} UTXOs): need ${requiredAmount}, have ${total}`)
+    const walletTotal = sorted.reduce((acc, u) => acc + u.tokenAmount, BigInt(0))
+    if (walletTotal >= requiredAmount && sorted.length > maxInputs) {
+      throw new Error(
+        `Token UTXOs fragmented (max ${maxInputs} inputs per tx): top ${maxInputs} UTXOs hold ${total} raw units (need ${requiredAmount}), while wallet total across ${sorted.length} UTXOs is ${walletTotal}. Please merge token UTXOs or reduce order size.`
+      )
+    }
+    throw new Error(
+      `Insufficient token balance (in <=${maxInputs} UTXOs): need ${requiredAmount}, have ${total}`
+    )
   }
   return { selected, total }
 }

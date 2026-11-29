@@ -1,4 +1,5 @@
 import * as assert from 'assert'
+import * as http from 'http'
 import * as os from 'os'
 import * as path from 'path'
 import * as fs from 'fs'
@@ -10,7 +11,7 @@ import {
   scrypt,
   TokenProto,
 } from '../src/core-bridge'
-import { InMemoryChainProvider } from '../src/chain-provider'
+import { HigunChainProvider, InMemoryChainProvider } from '../src/chain-provider'
 import { DraftBuildResult, FinalizeResult, getMvcV10TxId, OrderbookTxBuilder, SignRequestItem, UserSignatureInput } from '../src/tx-builder'
 import { createOrderbookSidecarServer } from '../src/server'
 
@@ -984,6 +985,108 @@ async function runTests() {
     const afterTokRefund = await builder.listRefundableFillers(addrTaker)
     assert.strictEqual(afterTokRefund.length, 0, 'refunded OrderTokenFiller must disappear immediately')
     console.log('[PASS] Flow 9b: Stranded OrderTokenFiller discovered & refunded (tokens + SPACE) via OP_REFUND')
+  }
+
+  // =========================================================================
+  // Flow 10: HigunChainProvider.getTokenUtxos via local ft-utxo-indexer (/ft/utxos)
+  //          + clear fragmented-UTXO error message when >3 small token UTXOs
+  // =========================================================================
+  {
+    const oldBigTok = mintTokenFor(addrTaker, BigInt('12783982986816'))
+    const recentSmallTok = mintTokenFor(addrTaker, BigInt('100000000'))
+    const rawMap = new Map<string, string>([
+      [oldBigTok.txid.toLowerCase(), await chain.getRawTx(oldBigTok.txid)],
+      [recentSmallTok.txid.toLowerCase(), await chain.getRawTx(recentSmallTok.txid)],
+    ])
+    const mockSrv = http.createServer((req, res) => {
+      const u = new URL(req.url || '/', 'http://127.0.0.1')
+      if (u.pathname === '/ft/utxos') {
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(
+          JSON.stringify({
+            code: 0,
+            message: 'success',
+            data: {
+              address: addrTaker,
+              utxos: [
+                {
+                  txid: recentSmallTok.txid,
+                  txIndex: recentSmallTok.vout,
+                  valueString: recentSmallTok.tokenAmount.toString(),
+                  satoshi: recentSmallTok.satoshis,
+                  height: -1,
+                },
+                {
+                  txid: oldBigTok.txid,
+                  txIndex: oldBigTok.vout,
+                  valueString: oldBigTok.tokenAmount.toString(),
+                  satoshi: oldBigTok.satoshis,
+                  height: 186622,
+                },
+              ],
+            },
+          })
+        )
+        return
+      }
+      const m = u.pathname.match(/^\/mvc\/tx\/([0-9a-fA-F]+)\/raw$/)
+      if (m && rawMap.has(m[1].toLowerCase())) {
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ txHex: rawMap.get(m[1].toLowerCase()) }))
+        return
+      }
+      res.writeHead(404)
+      res.end('not found')
+    })
+    await new Promise<void>((resolve) => mockSrv.listen(0, '127.0.0.1', () => resolve()))
+    const mockPort = (mockSrv.address() as any).port
+    const mockBase = `http://127.0.0.1:${mockPort}`
+    try {
+      const provider = new HigunChainProvider({
+        higunUrl: mockBase,
+        ftIndexerUrl: mockBase,
+        metaletApiBase: 'http://127.0.0.1:1', // must NOT be called when ftIndexer succeeds
+        net: 'testnet',
+      })
+      const found = await provider.getTokenUtxos(addrTaker, tokenCodeHash, tokenID)
+      assert.strictEqual(found.length, 2, 'ft-utxo-indexer must return both confirmed and mempool UTXOs')
+      assert.strictEqual(found[0].txid, oldBigTok.txid, 'must sort largest token UTXO first')
+      assert.strictEqual(found[0].tokenAmount.toString(), '12783982986816')
+      assert.strictEqual(found[1].txid, recentSmallTok.txid)
+    } finally {
+      mockSrv.close()
+    }
+
+    // Verify fragmented-UTXO error explains total balance across >3 UTXOs clearly
+    const dustToks = [
+      mintTokenFor(addrTaker, BigInt(1000)),
+      mintTokenFor(addrTaker, BigInt(1000)),
+      mintTokenFor(addrTaker, BigInt(1000)),
+      mintTokenFor(addrTaker, BigInt(1000)),
+    ]
+    chain.setTokenUtxos(addrTaker, dustToks)
+    chain.setMvcUtxos(addrTaker, [fundMvc(addrTaker, 5_000_000)])
+    let fragErr = ''
+    try {
+      await builder.buildPlaceAsk({
+        makerAddress: addrTaker,
+        tokenCodeHash,
+        tokenID,
+        tokenAmount: '3500',
+        priceNum: '10',
+        priceDen: '1',
+        minFillAmount: '100',
+        feeBps: 0,
+        feeAddress: addrFee,
+      })
+    } catch (e: any) {
+      fragErr = e?.message || String(e)
+    }
+    assert.ok(
+      fragErr.includes('Token UTXOs fragmented'),
+      `expected fragmented-UTXO error message, got: ${fragErr}`
+    )
+    console.log('[PASS] Flow 10: ft-utxo-indexer primary UTXO discovery & fragmented-UTXO error verified')
   }
 
   srv.close()

@@ -75,23 +75,33 @@ async function runWithConcurrency<T, R>(
 }
 
 /**
- * Production ChainProvider backed by Higun (/mvc/tx/:txid/raw, /mvc/broadcast, /utxos)
- * and Metalet Wallet API v4 (/v4/mvc/address/utxo-list, /tx/raw, /tx/broadcast, /address/contract/ft/tx-list).
+ * Production ChainProvider backed by Higun (/mvc/tx/:txid/raw, /mvc/broadcast, /utxos),
+ * local FT UTXO indexer (/ft/utxos), and Metalet Wallet API v4
+ * (/v4/mvc/address/utxo-list, /tx/raw, /tx/broadcast, /address/contract/ft/tx-list).
  */
 export class HigunChainProvider implements ChainProvider {
   private readonly higunUrl: string
+  private readonly ftIndexerUrl: string
   private readonly metaletMvcBase: string
   private readonly net: 'livenet' | 'testnet'
   private readonly txCache = new Map<string, string>()
-  // Short-lived 0-conf UTXO overlay (60s TTL) so back-to-back transactions (e.g. Cross & Post Limit
-  // orders or multi-batch sweeps) immediately exclude just-spent inputs and see newly created change.
+  // 0-conf UTXO overlay (15m TTL to span MVC's ~10m block interval) so back-to-back transactions
+  // (e.g. rapid Market Sell -> Market Buy, Cross & Post Limit, or multi-batch sweeps) immediately
+  // exclude just-spent inputs and see newly created change/proceeds even before indexer/Metalet catch up.
   private readonly recentSpent = new Map<string, number>()
   private readonly recentMvcOutputs = new Map<string, Array<MvcUtxo & { expiresAt: number }>>()
   private readonly recentTokenOutputs = new Map<string, Array<TokenUtxo & { expiresAt: number }>>()
-  private static readonly ZERO_CONF_TTL_MS = 60_000
+  private static readonly ZERO_CONF_TTL_MS = 15 * 60_000
+  private static readonly MAX_OVERLAY_ENTRIES = 10_000
 
-  constructor(opts: { higunUrl: string; metaletApiBase: string; net: 'livenet' | 'testnet' }) {
+  constructor(opts: {
+    higunUrl: string
+    ftIndexerUrl?: string
+    metaletApiBase: string
+    net: 'livenet' | 'testnet'
+  }) {
     this.higunUrl = opts.higunUrl.replace(/\/+$/, '')
+    this.ftIndexerUrl = (opts.ftIndexerUrl || '').replace(/\/+$/, '')
     this.metaletMvcBase = normalizeMetaletMvcBase(opts.metaletApiBase)
     this.net = opts.net
   }
@@ -100,6 +110,14 @@ export class HigunChainProvider implements ChainProvider {
     const now = Date.now()
     for (const [k, exp] of this.recentSpent.entries()) {
       if (now > exp) this.recentSpent.delete(k)
+    }
+    if (this.recentSpent.size > HigunChainProvider.MAX_OVERLAY_ENTRIES) {
+      const overflow = this.recentSpent.size - HigunChainProvider.MAX_OVERLAY_ENTRIES
+      let removed = 0
+      for (const k of this.recentSpent.keys()) {
+        this.recentSpent.delete(k)
+        if (++removed >= overflow) break
+      }
     }
     for (const [k, arr] of this.recentMvcOutputs.entries()) {
       const kept = arr.filter((u) => now <= u.expiresAt && !this.recentSpent.has(`${u.txid.toLowerCase()}:${u.vout}`))
@@ -428,12 +446,164 @@ export class HigunChainProvider implements ChainProvider {
     }
   }
 
+  private async getTokenUtxosFromIndexer(
+    address: string,
+    addrHashHex: string,
+    tokenCodeHash: string,
+    tokenID: string
+  ): Promise<TokenUtxo[]> {
+    const wantCodeHash = tokenCodeHash.toLowerCase()
+    const wantTokenID = tokenID.toLowerCase()
+
+    type RawFtCandidate = {
+      txid: string
+      vout: number
+      value: bigint
+      satoshis: number
+    }
+
+    const candidates: RawFtCandidate[] = []
+    const seenCand = new Set<string>()
+    let flag = ''
+    const pageSize = 100
+
+    for (let page = 0; page < 20; page++) {
+      const list = await this.retry(`getFtIndexerUtxos(${address},${tokenID},flag=${flag})`, async () => {
+        const params: Record<string, any> = {
+          address,
+          codeHash: tokenCodeHash,
+          genesis: tokenID,
+          size: pageSize,
+        }
+        if (flag) params.flag = flag
+        const resp = await axios.get(`${this.ftIndexerUrl}/ft/utxos`, {
+          params,
+          timeout: 15000,
+        })
+        if (!resp.data || resp.data.code !== 0 || !resp.data.data) {
+          throw new Error(`Unexpected ft-utxo-indexer response: ${JSON.stringify(resp.data)}`)
+        }
+        const rawList = resp.data.data.utxos ?? resp.data.data.list ?? []
+        return Array.isArray(rawList) ? rawList : []
+      })
+      if (list.length === 0) break
+
+      let nextFlag = ''
+      for (const item of list) {
+        const txid = String(item.txid || item.txId || '').toLowerCase()
+        const vout = Number(item.txIndex ?? item.vout ?? item.outIndex ?? -1)
+        const valStr = String(item.valueString ?? item.value ?? '0')
+        const satoshis = Number(item.satoshi ?? item.satoshiString ?? 0)
+        if (item.flag !== undefined && item.flag !== null && String(item.flag) !== '') {
+          nextFlag = String(item.flag)
+        }
+        if (!txid || vout < 0) continue
+        let value = BigInt(0)
+        try {
+          value = BigInt(valStr)
+        } catch (_) {
+          continue
+        }
+        if (value <= BigInt(0)) continue
+        const key = `${txid}:${vout}`
+        if (seenCand.has(key)) continue
+        seenCand.add(key)
+        candidates.push({ txid, vout, value, satoshis })
+      }
+
+      if (list.length < pageSize || !nextFlag || nextFlag === '0' || nextFlag === flag) break
+      flag = nextFlag
+    }
+
+    this.pruneZeroConfOverlay()
+    const overlayKey = `${addrHashHex}:${wantCodeHash}:${wantTokenID}`
+    const localToks = this.recentTokenOutputs.get(overlayKey) || []
+
+    // Filter out recently spent outpoints and sort largest-first before fetching raw txs
+    const unspentCandidates = candidates
+      .filter((c) => !this.recentSpent.has(`${c.txid}:${c.vout}`))
+      .sort((a, b) => (b.value > a.value ? 1 : b.value < a.value ? -1 : 0))
+
+    // Cap raw tx fetches to the top 30 largest UTXOs (FT contract uses <=3 inputs per tx)
+    const topCandidates = unspentCandidates.slice(0, 30)
+    const uniqueTxids = Array.from(new Set(topCandidates.map((c) => c.txid)))
+    const rawHexList = await runWithConcurrency(uniqueTxids, 6, (id) => this.getRawTx(id))
+    const txById = new Map<string, any>()
+    for (let i = 0; i < uniqueTxids.length; i++) {
+      txById.set(uniqueTxids[i], new mvc.Transaction(rawHexList[i]))
+    }
+
+    const out: TokenUtxo[] = []
+    const seenOut = new Set<string>()
+    for (const c of topCandidates) {
+      const tx = txById.get(c.txid)
+      if (!tx || c.vout < 0 || c.vout >= (tx.outputs || []).length) continue
+      const output = tx.outputs[c.vout]
+      const scriptBuf: Buffer = output.script.toBuffer()
+      if (scriptBuf.length < TokenProto.DATA_LEN + 20) continue
+      try {
+        const outTokenID = TokenProto.getTokenID(scriptBuf).toString('hex').toLowerCase()
+        const outCodeHash = TokenProto.getScriptCodeHash(scriptBuf).toString('hex').toLowerCase()
+        const outAddr = TokenProto.getTokenAddress(scriptBuf).toString('hex').toLowerCase()
+        const tokAmt = TokenProto.getTokenAmount(scriptBuf)
+        if (
+          outTokenID !== wantTokenID ||
+          outCodeHash !== wantCodeHash ||
+          outAddr !== addrHashHex ||
+          tokAmt <= BigInt(0)
+        ) {
+          continue
+        }
+        const canonId = canonicalV10TxId(tx).toLowerCase()
+        const outKey = `${canonId}:${c.vout}`
+        if (this.recentSpent.has(outKey) || seenOut.has(outKey)) continue
+        seenOut.add(outKey)
+        out.push({
+          txid: canonId,
+          vout: c.vout,
+          satoshis: Number(output.satoshis),
+          scriptHex: scriptBuf.toString('hex'),
+          tokenAmount: tokAmt,
+          tokenID: outTokenID,
+          tokenCodeHash: outCodeHash,
+        })
+      } catch (_) {
+        // non-token output
+      }
+    }
+
+    for (const u of localToks) {
+      const outKey = `${u.txid.toLowerCase()}:${u.vout}`
+      if (this.recentSpent.has(outKey) || seenOut.has(outKey)) continue
+      seenOut.add(outKey)
+      const { expiresAt: _e, ...rest } = u
+      out.push(rest)
+    }
+
+    out.sort((a, b) => (a.tokenAmount > b.tokenAmount ? -1 : a.tokenAmount < b.tokenAmount ? 1 : 0))
+    return out
+  }
+
   async getTokenUtxos(address: string, tokenCodeHash: string, tokenID: string): Promise<TokenUtxo[]> {
     const addrHashHex = new mvc.Address(address, this.net).hashBuffer.toString('hex').toLowerCase()
     const wantCodeHash = tokenCodeHash.toLowerCase()
     const wantTokenID = tokenID.toLowerCase()
 
-    // Paginate Metalet v4 ft/tx-list until flag === '0' (same battle-tested strategy as swap-engine.ts)
+    // Primary: authoritative FT UTXO indexer (/ft/utxos) — returns full confirmed + mempool FT UTXO set
+    // regardless of UTXO age (Metalet ft/tx-list only returns recent txs and can miss older confirmed UTXOs).
+    if (this.ftIndexerUrl) {
+      try {
+        return await this.getTokenUtxosFromIndexer(address, addrHashHex, tokenCodeHash, tokenID)
+      } catch (indexerErr: any) {
+        console.warn(
+          `[ChainProvider] ft-utxo-indexer failed for ${address}/${tokenID}, falling back to Metalet ft/tx-list: ${
+            indexerErr?.message || indexerErr
+          }`
+        )
+      }
+    }
+
+    // Fallback: paginate Metalet v4 ft/tx-list until flag === '0'
     const txIds: string[] = []
     const txIdSet = new Set<string>()
     let flag = ''

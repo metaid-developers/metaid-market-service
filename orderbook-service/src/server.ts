@@ -130,6 +130,7 @@ export function startSidecar(cfgOverride?: Partial<OrderbookSidecarConfig>, chai
     chainOverride ||
     new HigunChainProvider({
       higunUrl: cfg.higunUrl,
+      ftIndexerUrl: cfg.ftIndexerUrl,
       metaletApiBase: cfg.metaletApiBase,
       net: cfg.net,
     })
@@ -148,7 +149,7 @@ if (require.main === module) {
   const { cfg, contracts, server } = startSidecar()
   server.listen(cfg.port, cfg.host, () => {
     console.log(
-      `[orderbook-service] listening on http://${cfg.host}:${cfg.port} (net=${cfg.net}, askCodeHash=${contracts.askCodeHashHex}, bidCodeHash=${contracts.bidCodeHashHex})`
+      `[orderbook-service] listening on http://${cfg.host}:${cfg.port} (net=${cfg.net}, ftIndexer=${cfg.ftIndexerUrl || 'disabled'}, askCodeHash=${contracts.askCodeHashHex}, bidCodeHash=${contracts.bidCodeHashHex})`
     )
   })
 }
