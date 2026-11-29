@@ -584,30 +584,20 @@ export class HigunChainProvider implements ChainProvider {
     return out
   }
 
-  async getTokenUtxos(address: string, tokenCodeHash: string, tokenID: string): Promise<TokenUtxo[]> {
-    const addrHashHex = new mvc.Address(address, this.net).hashBuffer.toString('hex').toLowerCase()
+  private async getTokenUtxosFromMetaletTxList(
+    address: string,
+    addrHashHex: string,
+    tokenCodeHash: string,
+    tokenID: string,
+    maxPages = 50
+  ): Promise<{ utxos: TokenUtxo[]; spent: Set<string> }> {
     const wantCodeHash = tokenCodeHash.toLowerCase()
     const wantTokenID = tokenID.toLowerCase()
 
-    // Primary: authoritative FT UTXO indexer (/ft/utxos) — returns full confirmed + mempool FT UTXO set
-    // regardless of UTXO age (Metalet ft/tx-list only returns recent txs and can miss older confirmed UTXOs).
-    if (this.ftIndexerUrl) {
-      try {
-        return await this.getTokenUtxosFromIndexer(address, addrHashHex, tokenCodeHash, tokenID)
-      } catch (indexerErr: any) {
-        console.warn(
-          `[ChainProvider] ft-utxo-indexer failed for ${address}/${tokenID}, falling back to Metalet ft/tx-list: ${
-            indexerErr?.message || indexerErr
-          }`
-        )
-      }
-    }
-
-    // Fallback: paginate Metalet v4 ft/tx-list until flag === '0'
     const txIds: string[] = []
     const txIdSet = new Set<string>()
     let flag = ''
-    for (let page = 0; page < 50; page++) {
+    for (let page = 0; page < maxPages; page++) {
       const list = await this.retry(`getFtTxList(${address},${tokenID},flag=${flag})`, async () => {
         const params: Record<string, any> = {
           net: this.net,
@@ -619,13 +609,13 @@ export class HigunChainProvider implements ChainProvider {
         if (flag) params.flag = flag
         const resp = await axios.get(`${this.metaletMvcBase}/address/contract/ft/tx-list`, {
           params,
-          timeout: 20000,
+          timeout: maxPages === 1 ? 8000 : 20000,
         })
         if (!resp.data || resp.data.code !== 0 || !resp.data.data) {
           throw new Error(`Unexpected ft tx-list response: ${JSON.stringify(resp.data)}`)
         }
         return Array.isArray(resp.data.data.list) ? resp.data.data.list : []
-      })
+      }, maxPages === 1 ? 2 : 4)
       if (list.length === 0) break
       for (const item of list) {
         const id = String(item.txid || item.txId || '')
@@ -639,16 +629,9 @@ export class HigunChainProvider implements ChainProvider {
       flag = nextFlag
     }
 
-    this.pruneZeroConfOverlay()
-    const overlayKey = `${addrHashHex}:${wantCodeHash}:${wantTokenID}`
-    const localToks = this.recentTokenOutputs.get(overlayKey) || []
-
+    const spent = new Set<string>(this.recentSpent.keys())
     if (txIds.length === 0) {
-      const onlyLocal = localToks
-        .filter((u) => !this.recentSpent.has(`${u.txid.toLowerCase()}:${u.vout}`))
-        .map(({ expiresAt: _e, ...rest }) => rest)
-      onlyLocal.sort((a, b) => (a.tokenAmount > b.tokenAmount ? -1 : a.tokenAmount < b.tokenAmount ? 1 : 0))
-      return onlyLocal
+      return { utxos: [], spent }
     }
 
     const rawHexes = await runWithConcurrency(txIds, 6, (id) => this.getRawTx(id))
@@ -660,7 +643,6 @@ export class HigunChainProvider implements ChainProvider {
       return { tx, canonId, legacyId, apiId }
     })
 
-    const spent = new Set<string>(this.recentSpent.keys())
     for (const { tx } of parsedTxs) {
       for (const inp of tx.inputs) {
         spent.add(`${inp.prevTxId.toString('hex').toLowerCase()}:${inp.outputIndex}`)
@@ -706,6 +688,63 @@ export class HigunChainProvider implements ChainProvider {
       }
     }
 
+    return { utxos: out, spent }
+  }
+
+  async getTokenUtxos(address: string, tokenCodeHash: string, tokenID: string): Promise<TokenUtxo[]> {
+    const addrHashHex = new mvc.Address(address, this.net).hashBuffer.toString('hex').toLowerCase()
+    const wantCodeHash = tokenCodeHash.toLowerCase()
+    const wantTokenID = tokenID.toLowerCase()
+
+    // Primary: authoritative FT UTXO indexer (/ft/utxos) — returns full historical confirmed FT UTXOs
+    // regardless of age. Merged with Metalet page-0 recent ft/tx-list so brand-new 0-conf mempool FT
+    // outputs (including contract-hash order lock txs not yet indexed by ft-utxo-indexer) and external
+    // mempool spends are reflected immediately.
+    if (this.ftIndexerUrl) {
+      try {
+        const indexerUtxos = await this.getTokenUtxosFromIndexer(address, addrHashHex, tokenCodeHash, tokenID)
+        let recentMetaletUtxos: TokenUtxo[] = []
+        let recentMetaletSpent = new Set<string>()
+        try {
+          const recent = await this.getTokenUtxosFromMetaletTxList(address, addrHashHex, tokenCodeHash, tokenID, 1)
+          recentMetaletUtxos = recent.utxos
+          recentMetaletSpent = recent.spent
+        } catch (_) {
+          // Non-fatal: indexer results + local 0-conf overlay remain authoritative
+        }
+
+        const merged: TokenUtxo[] = []
+        const seen = new Set<string>()
+        for (const u of [...indexerUtxos, ...recentMetaletUtxos]) {
+          const key = `${u.txid.toLowerCase()}:${u.vout}`
+          if (this.recentSpent.has(key) || recentMetaletSpent.has(key) || seen.has(key)) continue
+          seen.add(key)
+          merged.push(u)
+        }
+        merged.sort((a, b) => (a.tokenAmount > b.tokenAmount ? -1 : a.tokenAmount < b.tokenAmount ? 1 : 0))
+        return merged
+      } catch (indexerErr: any) {
+        console.warn(
+          `[ChainProvider] ft-utxo-indexer failed for ${address}/${tokenID}, falling back to Metalet ft/tx-list: ${
+            indexerErr?.message || indexerErr
+          }`
+        )
+      }
+    }
+
+    // Fallback: paginate Metalet v4 ft/tx-list until flag === '0'
+    this.pruneZeroConfOverlay()
+    const overlayKey = `${addrHashHex}:${wantCodeHash}:${wantTokenID}`
+    const localToks = this.recentTokenOutputs.get(overlayKey) || []
+    const { utxos: out, spent } = await this.getTokenUtxosFromMetaletTxList(
+      address,
+      addrHashHex,
+      tokenCodeHash,
+      tokenID,
+      50
+    )
+
+    const seenOut = new Set<string>(out.map((u) => `${u.txid.toLowerCase()}:${u.vout}`))
     for (const u of localToks) {
       const outKey = `${u.txid.toLowerCase()}:${u.vout}`
       if (spent.has(outKey) || seenOut.has(outKey)) continue

@@ -994,13 +994,22 @@ async function runTests() {
   {
     const oldBigTok = mintTokenFor(addrTaker, BigInt('12783982986816'))
     const recentSmallTok = mintTokenFor(addrTaker, BigInt('100000000'))
+    const zeroConfContractTok = mintTokenFor(addrMaker, BigInt('200000000'))
     const rawMap = new Map<string, string>([
       [oldBigTok.txid.toLowerCase(), await chain.getRawTx(oldBigTok.txid)],
       [recentSmallTok.txid.toLowerCase(), await chain.getRawTx(recentSmallTok.txid)],
+      [zeroConfContractTok.txid.toLowerCase(), await chain.getRawTx(zeroConfContractTok.txid)],
     ])
     const mockSrv = http.createServer((req, res) => {
       const u = new URL(req.url || '/', 'http://127.0.0.1')
       if (u.pathname === '/ft/utxos') {
+        const reqAddr = u.searchParams.get('address') || ''
+        if (reqAddr === addrMaker) {
+          // Simulate ft-utxo-indexer missing a brand-new 0-conf contract FT UTXO
+          res.writeHead(200, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ code: 0, message: 'success', data: { address: reqAddr, utxos: null, count: 0 } }))
+          return
+        }
         res.writeHead(200, { 'Content-Type': 'application/json' })
         res.end(
           JSON.stringify({
@@ -1029,6 +1038,16 @@ async function runTests() {
         )
         return
       }
+      if (u.pathname === '/v4/mvc/address/contract/ft/tx-list') {
+        const reqAddr = u.searchParams.get('address') || ''
+        const list =
+          reqAddr === addrMaker
+            ? [{ flag: '0', txid: zeroConfContractTok.txid, height: -1, income: 200000000, outcome: 0 }]
+            : []
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ code: 0, message: 'success', data: { list } }))
+        return
+      }
       const m = u.pathname.match(/^\/mvc\/tx\/([0-9a-fA-F]+)\/raw$/)
       if (m && rawMap.has(m[1].toLowerCase())) {
         res.writeHead(200, { 'Content-Type': 'application/json' })
@@ -1045,7 +1064,7 @@ async function runTests() {
       const provider = new HigunChainProvider({
         higunUrl: mockBase,
         ftIndexerUrl: mockBase,
-        metaletApiBase: 'http://127.0.0.1:1', // must NOT be called when ftIndexer succeeds
+        metaletApiBase: mockBase,
         net: 'testnet',
       })
       const found = await provider.getTokenUtxos(addrTaker, tokenCodeHash, tokenID)
@@ -1053,6 +1072,12 @@ async function runTests() {
       assert.strictEqual(found[0].txid, oldBigTok.txid, 'must sort largest token UTXO first')
       assert.strictEqual(found[0].tokenAmount.toString(), '12783982986816')
       assert.strictEqual(found[1].txid, recentSmallTok.txid)
+
+      // Verify hybrid merge finds 0-conf contract FT UTXO via Metalet page-0 even when ft-utxo-indexer returns utxos:null
+      const foundZeroConf = await provider.getTokenUtxos(addrMaker, tokenCodeHash, tokenID)
+      assert.strictEqual(foundZeroConf.length, 1, 'hybrid merge must find 0-conf FT UTXO from Metalet page 0')
+      assert.strictEqual(foundZeroConf[0].txid, zeroConfContractTok.txid)
+      assert.strictEqual(foundZeroConf[0].tokenAmount.toString(), '200000000')
     } finally {
       mockSrv.close()
     }
