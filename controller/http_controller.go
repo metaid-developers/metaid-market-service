@@ -125,6 +125,9 @@ func Run() {
 
 		// MVC Orderbook DEX V2 (non-custodial smart-contract orderbook)
 		RegisterOrderbookRoutes(v1)
+
+		// Cross-Chain Bridge (proxied to internal metaid-bridge-server; public allowlisted routes only)
+		RegisterBridgeRoutes(v1)
 	}
 
 	url := ginSwagger.URL("/swagger/doc.json")

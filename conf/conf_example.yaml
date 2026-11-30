@@ -92,6 +92,15 @@ auto_bridge_rule:
 swap:
   service_url: "http://127.0.0.1:18080"
 
+bridge:
+  service_url: "http://127.0.0.1:40832"
+  testnet_service_url: ""
+  # Set mbtc_token_id after deploying fixed-supply 21M MBTC (Mapped Bitcoin) on mainnet.
+  # Once set, /book orderbook defaults (MBTC/SPACE, METAID/MBTC) and ID-Coin floor aggregation
+  # automatically prioritize MBTC as the primary BTC-pegged quote token.
+  mbtc_codehash: "c9cc7bbd1010b44873959a8b1a2bcedeb62302b7"
+  mbtc_token_id: ""
+
 order:
   min_price_amount_btc: 2000
   min_price_amount_doge: 1000000

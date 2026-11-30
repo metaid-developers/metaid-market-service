@@ -56,6 +56,11 @@ var (
 
 	SwapServiceUrl string = "http://127.0.0.1:18080"
 
+	BridgeServiceUrl        string = "http://127.0.0.1:40832"
+	BridgeTestnetServiceUrl string = ""
+	MbtcCodeHash            string = "c9cc7bbd1010b44873959a8b1a2bcedeb62302b7"
+	MbtcTokenID             string = ""
+
 	MinOrderPriceAmountBtc  int64 = 2000
 	MinOrderPriceAmountDoge int64 = 1000000
 
@@ -99,13 +104,23 @@ const (
 
 func DefaultOrderbookPresetPairs() []OrderbookPresetPairConfig {
 	const (
-		wbtcCH   = "c9cc7bbd1010b44873959a8b1a2bcedeb62302b7"
-		wbtcID   = "2ee1af1ae2d3605f08894c17358c99f1fc4c1325"
-		metaidCH = "c9cc7bbd1010b44873959a8b1a2bcedeb62302b7"
-		metaidID = "28a481ecdae9499a599a9457ae70b5cf234ef417"
-		mcCH     = "a2421f1e90c6048c36745edd44fad682e8644693"
-		mcID     = "07e4c5a9f866164108de005be81d40ccbd2e964c"
+		legacyWbtcCH = "c9cc7bbd1010b44873959a8b1a2bcedeb62302b7"
+		legacyWbtcID = "2ee1af1ae2d3605f08894c17358c99f1fc4c1325"
+		metaidCH     = "c9cc7bbd1010b44873959a8b1a2bcedeb62302b7"
+		metaidID     = "28a481ecdae9499a599a9457ae70b5cf234ef417"
+		mcCH         = "a2421f1e90c6048c36745edd44fad682e8644693"
+		mcID         = "07e4c5a9f866164108de005be81d40ccbd2e964c"
 	)
+	btcQuoteCH := legacyWbtcCH
+	btcQuoteID := legacyWbtcID
+	btcQuoteSym := "WBTC"
+	if strings.TrimSpace(MbtcTokenID) != "" {
+		if strings.TrimSpace(MbtcCodeHash) != "" {
+			btcQuoteCH = strings.ToLower(strings.TrimSpace(MbtcCodeHash))
+		}
+		btcQuoteID = strings.ToLower(strings.TrimSpace(MbtcTokenID))
+		btcQuoteSym = "MBTC"
+	}
 	return []OrderbookPresetPairConfig{
 		{
 			PairKey:       mcCH + ":" + mcID,
@@ -117,23 +132,23 @@ func DefaultOrderbookPresetPairs() []OrderbookPresetPairConfig {
 			QuoteDecimals: 8,
 		},
 		{
-			PairKey:       wbtcCH + ":" + wbtcID,
-			TokenCodeHash: wbtcCH,
-			TokenID:       wbtcID,
-			Symbol:        "WBTC",
+			PairKey:       btcQuoteCH + ":" + btcQuoteID,
+			TokenCodeHash: btcQuoteCH,
+			TokenID:       btcQuoteID,
+			Symbol:        btcQuoteSym,
 			Decimals:      8,
 			QuoteSymbol:   "SPACE",
 			QuoteDecimals: 8,
 		},
 		{
-			PairKey:            metaidCH + ":" + metaidID + "/" + wbtcCH + ":" + wbtcID,
+			PairKey:            metaidCH + ":" + metaidID + "/" + btcQuoteCH + ":" + btcQuoteID,
 			TokenCodeHash:      metaidCH,
 			TokenID:            metaidID,
 			Symbol:             "METAID",
 			Decimals:           8,
-			QuoteTokenCodeHash: wbtcCH,
-			QuoteTokenID:       wbtcID,
-			QuoteSymbol:        "WBTC",
+			QuoteTokenCodeHash: btcQuoteCH,
+			QuoteTokenID:       btcQuoteID,
+			QuoteSymbol:        btcQuoteSym,
 			QuoteDecimals:      8,
 		},
 	}
@@ -144,16 +159,25 @@ func DefaultOrderbookConfig() *OrderbookConfig {
 	if strings.EqualFold(Net, "testnet") {
 		listingAddr = DefaultOrderbookListingFeeAddressTest
 	}
+	quoteTokens := []string{
+		"c9cc7bbd1010b44873959a8b1a2bcedeb62302b7:2ee1af1ae2d3605f08894c17358c99f1fc4c1325",
+	}
+	if strings.TrimSpace(MbtcTokenID) != "" {
+		mbtcCH := "c9cc7bbd1010b44873959a8b1a2bcedeb62302b7"
+		if strings.TrimSpace(MbtcCodeHash) != "" {
+			mbtcCH = strings.ToLower(strings.TrimSpace(MbtcCodeHash))
+		}
+		mbtcKey := mbtcCH + ":" + strings.ToLower(strings.TrimSpace(MbtcTokenID))
+		quoteTokens = append([]string{mbtcKey}, quoteTokens...)
+	}
 	return &OrderbookConfig{
-		Enabled:       false,
-		ServiceUrl:    "http://127.0.0.1:18082",
-		HigunUrl:      "http://127.0.0.1:8080",
-		AskCodeHash:   "2704a8071b898b895b6d7bac3158959cea17c6d7",
-		BidCodeHash:   "fdf3bc81875c241e4bb58c54fe3272ad6bbccebc",
-		TokenCodeHash: "e4082bffecd647405c2a9b3d5f23d7abb2f6018e",
-		QuoteTokens: []string{
-			"c9cc7bbd1010b44873959a8b1a2bcedeb62302b7:2ee1af1ae2d3605f08894c17358c99f1fc4c1325",
-		},
+		Enabled:           false,
+		ServiceUrl:        "http://127.0.0.1:18082",
+		HigunUrl:          "http://127.0.0.1:8080",
+		AskCodeHash:       "2704a8071b898b895b6d7bac3158959cea17c6d7",
+		BidCodeHash:       "fdf3bc81875c241e4bb58c54fe3272ad6bbccebc",
+		TokenCodeHash:     "e4082bffecd647405c2a9b3d5f23d7abb2f6018e",
+		QuoteTokens:       quoteTokens,
 		PresetPairs:       DefaultOrderbookPresetPairs(),
 		FeeBps:            25,
 		FeeAddress:        "",
@@ -252,6 +276,18 @@ func InitConfig() {
 	AdminAPIKey = viper.GetString("admin.api_key")
 	if v := viper.GetString("swap.service_url"); v != "" {
 		SwapServiceUrl = v
+	}
+	if v := viper.GetString("bridge.service_url"); v != "" {
+		BridgeServiceUrl = v
+	}
+	if v := viper.GetString("bridge.testnet_service_url"); v != "" {
+		BridgeTestnetServiceUrl = v
+	}
+	if v := viper.GetString("bridge.mbtc_codehash"); v != "" {
+		MbtcCodeHash = strings.ToLower(strings.TrimSpace(v))
+	}
+	if v := viper.GetString("bridge.mbtc_token_id"); v != "" {
+		MbtcTokenID = strings.ToLower(strings.TrimSpace(v))
 	}
 	if v := viper.GetInt64("order.min_price_amount_btc"); v > 0 {
 		MinOrderPriceAmountBtc = v

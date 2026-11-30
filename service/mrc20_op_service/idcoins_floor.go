@@ -3,6 +3,7 @@ package mrc20_op_service
 import (
 	"encoding/json"
 	"io"
+	"metaid-market-service/conf"
 	"metaid-market-service/service/orderbook_service"
 	"net/http"
 	"strings"
@@ -18,6 +19,20 @@ const (
 	idCoinWbtcTokenID  = "2ee1af1ae2d3605f08894c17358c99f1fc4c1325"
 	idCoinBurnMaker20  = "0000000000000000000000000000000000000000"
 )
+
+func activeIdCoinQuoteTokens() [][2]string {
+	tokens := make([][2]string, 0, 2)
+	if id := strings.ToLower(strings.TrimSpace(conf.MbtcTokenID)); id != "" {
+		ch := strings.ToLower(strings.TrimSpace(conf.MbtcCodeHash))
+		if ch == "" {
+			ch = idCoinWbtcCodeHash
+		}
+		tokens = append(tokens, [2]string{ch, id})
+	}
+	// Keep legacy WBTC readable during migration so existing floor bids remain visible
+	tokens = append(tokens, [2]string{idCoinWbtcCodeHash, idCoinWbtcTokenID})
+	return tokens
+}
 
 type idCoinBridgeAsset struct {
 	Network             string `json:"network"`
@@ -44,10 +59,13 @@ var (
 
 func idCoinBridgeAssetListURL() string {
 	url := strings.TrimSpace(viper.GetString("idcoins.bridge_asset_list_url"))
-	if url == "" {
-		return "https://api.octopus.space/api-bridge-v3/assetList"
+	if url != "" {
+		return url
 	}
-	return url
+	if base := strings.TrimRight(strings.TrimSpace(conf.BridgeServiceUrl), "/"); base != "" {
+		return base + "/assetList"
+	}
+	return "http://127.0.0.1:40832/assetList"
 }
 
 // fetchBridgeAssetListCached fetches the octopus bridge asset list once per
@@ -152,38 +170,41 @@ func idCoinFloorData(tickId string) (string, int64) {
 	if book == nil {
 		return "0", 0
 	}
-	// Canonicalize exactly like the book does (same quote-priority table), so
-	// the pair key and the side our burn orders land on always match the
-	// book's own coordinates regardless of the priority configuration.
-	pairKey, _, _, _, _, canonicalSide := orderbook_service.CanonicalizeTokenPair(idCoinWbtcCodeHash, idCoinWbtcTokenID, ft.codeHash, ft.genesis)
-
 	var (
 		pool      int64 = 0
 		bestPrice decimal.Decimal
 		bestFound bool
 	)
-	for _, order := range book.ListLiveOrders("", pairKey, canonicalSide) {
-		if !order.IsTokenOrder {
-			continue
-		}
-		if order.MakerHash20 != idCoinBurnMaker20 {
-			continue
-		}
-		if order.SoftLocked {
-			continue
-		}
-		if !strings.EqualFold(order.SellTokenCodeHash, idCoinWbtcCodeHash) || !strings.EqualFold(order.SellTokenID, idCoinWbtcTokenID) {
-			continue
-		}
-		if !strings.EqualFold(order.BuyTokenCodeHash, ft.codeHash) || !strings.EqualFold(order.BuyTokenID, ft.genesis) {
-			continue
-		}
-		pool += int64(order.RemainAmount)
-		if order.PriceDen != 0 {
-			price := decimal.NewFromInt(int64(order.PriceNum)).Div(decimal.NewFromInt(int64(order.PriceDen)))
-			if !bestFound || price.GreaterThan(bestPrice) {
-				bestPrice = price
-				bestFound = true
+	for _, qt := range activeIdCoinQuoteTokens() {
+		quoteCH, quoteID := qt[0], qt[1]
+		// Canonicalize exactly like the book does (same quote-priority table), so
+		// the pair key and the side our burn orders land on always match the
+		// book's own coordinates regardless of the priority configuration.
+		pairKey, _, _, _, _, canonicalSide := orderbook_service.CanonicalizeTokenPair(quoteCH, quoteID, ft.codeHash, ft.genesis)
+
+		for _, order := range book.ListLiveOrders("", pairKey, canonicalSide) {
+			if !order.IsTokenOrder {
+				continue
+			}
+			if order.MakerHash20 != idCoinBurnMaker20 {
+				continue
+			}
+			if order.SoftLocked {
+				continue
+			}
+			if !strings.EqualFold(order.SellTokenCodeHash, quoteCH) || !strings.EqualFold(order.SellTokenID, quoteID) {
+				continue
+			}
+			if !strings.EqualFold(order.BuyTokenCodeHash, ft.codeHash) || !strings.EqualFold(order.BuyTokenID, ft.genesis) {
+				continue
+			}
+			pool += int64(order.RemainAmount)
+			if order.PriceDen != 0 {
+				price := decimal.NewFromInt(int64(order.PriceNum)).Div(decimal.NewFromInt(int64(order.PriceDen)))
+				if !bestFound || price.GreaterThan(bestPrice) {
+					bestPrice = price
+					bestFound = true
+				}
 			}
 		}
 	}

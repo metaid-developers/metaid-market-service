@@ -14,8 +14,23 @@ import { OrderTokenProto, TokenProto, scrypt } from '../../orderbook-service/src
 
 const { mvc, signTx, toHex } = scrypt as any
 
-export const WBTC_CODEHASH = 'c9cc7bbd1010b44873959a8b1a2bcedeb62302b7'
-export const WBTC_TOKEN_ID = '2ee1af1ae2d3605f08894c17358c99f1fc4c1325'
+// Default quote BTC-pegged MVC FT for floor bids:
+// Set IDCOIN_QUOTE_TOKEN_ID / MBTC_TOKEN_ID after deploying fixed-supply 21M MBTC on mainnet.
+// Falls back to legacy WBTC only when unset so existing local unit tests remain reproducible.
+export const LEGACY_WBTC_CODEHASH = 'c9cc7bbd1010b44873959a8b1a2bcedeb62302b7'
+export const LEGACY_WBTC_TOKEN_ID = '2ee1af1ae2d3605f08894c17358c99f1fc4c1325'
+export const MBTC_CODEHASH = (
+  process.env.IDCOIN_QUOTE_TOKEN_CODEHASH ||
+  process.env.MBTC_CODEHASH ||
+  LEGACY_WBTC_CODEHASH
+).toLowerCase()
+export const MBTC_TOKEN_ID = (
+  process.env.IDCOIN_QUOTE_TOKEN_ID ||
+  process.env.MBTC_TOKEN_ID ||
+  LEGACY_WBTC_TOKEN_ID
+).toLowerCase()
+export const WBTC_CODEHASH = MBTC_CODEHASH
+export const WBTC_TOKEN_ID = MBTC_TOKEN_ID
 export const BURN_MVC_ADDRESS = '1111111111111111111114oLvT2'
 
 /** deterministic per-batch salt: first 8 bytes of sha256('idcoin-floor:'+batchId).

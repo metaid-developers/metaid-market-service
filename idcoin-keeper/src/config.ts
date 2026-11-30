@@ -23,6 +23,8 @@ export interface KeeperConfig {
   bridgeUrl: string
   bridgeVaultAddress: string       // pinned BTC bridge vault
   bridgeFeeAllowlist: Set<string>  // allowed btcFeeAddress values
+  quoteTokenCodeHash: string       // MBTC (Mapped Bitcoin) codeHash on MVC
+  quoteTokenId: string             // MBTC (Mapped Bitcoin) genesis/tokenID on MVC
   batchHaircutBps: number          // cost budget for batching (150 = 1.5%)
   floorHaircutBps: number          // floor-price haircut (150 -> x10000/9850)
   bridgeMinSats: number
@@ -78,12 +80,25 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): KeeperConfig {
     maxFeeRatio: num(pick('IDCOIN_KEEPER_MAX_FEE_RATIO', 'maxFeeRatio'), 0.3),
     minUtxoSats: num(pick('IDCOIN_KEEPER_MIN_UTXO_SATS', 'minUtxoSats'), 1000),
     opsPort: num(pick('IDCOIN_KEEPER_OPS_PORT', 'opsPort'), 18090),
-    bridgeUrl: String(pick('IDCOIN_BRIDGE_URL', 'bridgeUrl') || 'https://api.octopus.space/api-bridge-v3'),
+    bridgeUrl: String(
+      pick('IDCOIN_BRIDGE_URL', 'bridgeUrl') ||
+        'https://api.metaid.market/api-market/api/v1/bridge'
+    ),
     bridgeVaultAddress: String(pick('IDCOIN_BRIDGE_VAULT', 'bridgeVaultAddress') || 'bc1qh90z428z4s0g9prcdf6rq00yg27uhxrtxlvvvv'),
     bridgeFeeAllowlist: new Set(
       String(pick('IDCOIN_BRIDGE_FEE_ALLOWLIST', 'bridgeFeeAllowlist') || 'bc1qyjg3wtuk7gyzd7tuug7sghhdj79whdf8wravre')
         .split(',').map((s) => s.trim()).filter(Boolean)
     ),
+    quoteTokenCodeHash: String(
+      pick('IDCOIN_QUOTE_TOKEN_CODEHASH', 'quoteTokenCodeHash') ||
+        env.MBTC_CODEHASH ||
+        'c9cc7bbd1010b44873959a8b1a2bcedeb62302b7'
+    ).toLowerCase(),
+    quoteTokenId: String(
+      pick('IDCOIN_QUOTE_TOKEN_ID', 'quoteTokenId') ||
+        env.MBTC_TOKEN_ID ||
+        '2ee1af1ae2d3605f08894c17358c99f1fc4c1325'
+    ).toLowerCase(),
     batchHaircutBps: num(pick('IDCOIN_BATCH_HAIRCUT_BPS', 'batchHaircutBps'), 150),
     floorHaircutBps: num(pick('IDCOIN_FLOOR_HAIRCUT_BPS', 'floorHaircutBps'), 150),
     bridgeMinSats: num(pick('IDCOIN_BRIDGE_MIN_SATS', 'bridgeMinSats'), 10_000),
