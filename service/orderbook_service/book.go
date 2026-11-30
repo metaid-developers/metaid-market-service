@@ -62,12 +62,14 @@ type LiveOrder struct {
 
 // DepthLevel is a single aggregated price bucket in the L2 orderbook.
 type DepthLevel struct {
-	Price         string `json:"price"`
-	TokenAmount   uint64 `json:"tokenAmount"`
-	SatsTotal     uint64 `json:"satsTotal"`
-	OrderCount    int    `json:"orderCount"`
-	LockedCount   int    `json:"lockedCount,omitempty"`
-	CumulativeTok uint64 `json:"cumulativeToken"`
+	Price           string `json:"price"`
+	TokenAmount     uint64 `json:"tokenAmount"`
+	SatsTotal       uint64 `json:"satsTotal"`
+	OrderCount      int    `json:"orderCount"`
+	LockedCount     int    `json:"lockedCount,omitempty"`
+	CumulativeTok   uint64 `json:"cumulativeToken"`
+	MinFillToken    uint64 `json:"minFillToken,omitempty"`
+	MaxMinFillToken uint64 `json:"maxMinFillToken,omitempty"`
 }
 
 // DepthSnapshot is returned by GET /api/v1/orderbook/depth.
@@ -390,6 +392,42 @@ func ParseLiveOrder(txid string, vout int, satoshis uint64, scriptHex string, he
 	return lo, nil
 }
 
+// effectiveOrderMinFillToken returns the minimum single-fill amount in BASE TOKEN raw units
+// required by contract rules to take any fill from order o.
+func effectiveOrderMinFillToken(o *LiveOrder) uint64 {
+	if o == nil || o.RemainToken == 0 {
+		return 0
+	}
+	var minTok uint64
+	if o.IsTokenOrder && o.Side == SideBid {
+		// Canonical FT/FT Bid: MinFillAmount is in Quote (sellToken) raw units.
+		minQuote := o.MinFillAmount
+		if minQuote > o.RemainAmount {
+			minQuote = o.RemainAmount
+		}
+		if minQuote > 0 && o.RemainAmount > minQuote && o.RemainAmount < 2*minQuote {
+			// Partial fill cannot leave remainQuoteNext >= minFill; only full fill is valid.
+			minQuote = o.RemainAmount
+		}
+		if o.RawPriceNum > 0 && o.RawPriceDen > 0 {
+			minTok = CalcAskGrossSats(minQuote, o.RawPriceNum, o.RawPriceDen)
+		}
+	} else {
+		minTok = o.MinFillAmount
+		if minTok > o.RemainToken {
+			minTok = o.RemainToken
+		}
+		if minTok > 0 && o.RemainToken > minTok && o.RemainToken < 2*minTok {
+			// Partial fill cannot leave remainNext >= minFill; only full fill is valid.
+			minTok = o.RemainToken
+		}
+	}
+	if minTok > o.RemainToken {
+		minTok = o.RemainToken
+	}
+	return minTok
+}
+
 // GetDepth aggregates live orders into L2 price buckets:
 //   - Asks: BucketPrice(..., SideAsk) [Ceil], sorted ascending
 //   - Bids: BucketPrice(..., SideBid) [Floor], sorted descending
@@ -408,11 +446,13 @@ func (b *OrderBook) GetDepth(pairKey string, precision int32, limit int) DepthSn
 	b.mu.RUnlock()
 
 	type aggBucket struct {
-		price       decimal.Decimal
-		tokenAmount uint64
-		satsTotal   uint64
-		orderCount  int
-		lockedCount int
+		price           decimal.Decimal
+		tokenAmount     uint64
+		satsTotal       uint64
+		orderCount      int
+		lockedCount     int
+		minFillToken    uint64
+		maxMinFillToken uint64
 	}
 
 	askMap := make(map[string]*aggBucket)
@@ -443,6 +483,13 @@ func (b *OrderBook) GetDepth(pairKey string, precision int32, limit int) DepthSn
 		if locked {
 			ab.lockedCount++
 		}
+		effMin := effectiveOrderMinFillToken(o)
+		if ab.orderCount == 1 || effMin < ab.minFillToken {
+			ab.minFillToken = effMin
+		}
+		if effMin > ab.maxMinFillToken {
+			ab.maxMinFillToken = effMin
+		}
 	}
 
 	askBuckets := make([]*aggBucket, 0, len(askMap))
@@ -472,12 +519,14 @@ func (b *OrderBook) GetDepth(pairKey string, precision int32, limit int) DepthSn
 	for _, ab := range askBuckets {
 		cumAsk += ab.tokenAmount
 		asks = append(asks, DepthLevel{
-			Price:         ab.price.String(),
-			TokenAmount:   ab.tokenAmount,
-			SatsTotal:     ab.satsTotal,
-			OrderCount:    ab.orderCount,
-			LockedCount:   ab.lockedCount,
-			CumulativeTok: cumAsk,
+			Price:           ab.price.String(),
+			TokenAmount:     ab.tokenAmount,
+			SatsTotal:       ab.satsTotal,
+			OrderCount:      ab.orderCount,
+			LockedCount:     ab.lockedCount,
+			CumulativeTok:   cumAsk,
+			MinFillToken:    ab.minFillToken,
+			MaxMinFillToken: ab.maxMinFillToken,
 		})
 	}
 
@@ -486,12 +535,14 @@ func (b *OrderBook) GetDepth(pairKey string, precision int32, limit int) DepthSn
 	for _, ab := range bidBuckets {
 		cumBid += ab.tokenAmount
 		bids = append(bids, DepthLevel{
-			Price:         ab.price.String(),
-			TokenAmount:   ab.tokenAmount,
-			SatsTotal:     ab.satsTotal,
-			OrderCount:    ab.orderCount,
-			LockedCount:   ab.lockedCount,
-			CumulativeTok: cumBid,
+			Price:           ab.price.String(),
+			TokenAmount:     ab.tokenAmount,
+			SatsTotal:       ab.satsTotal,
+			OrderCount:      ab.orderCount,
+			LockedCount:     ab.lockedCount,
+			CumulativeTok:   cumBid,
+			MinFillToken:    ab.minFillToken,
+			MaxMinFillToken: ab.maxMinFillToken,
 		})
 	}
 
